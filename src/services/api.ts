@@ -1,11 +1,9 @@
 /**
- * Meridian FX — Isolated API & Market Data Service Layer (v2.0)
+ * Meridian FX — Live API adapter for the FastAPI backend in `backend/`.
  *
- * All mock data, simulated order execution, real-time buying power / margin math,
- * virtual bankroll cap simulation, walk-forward backtesting, and OANDA v20 broker
- * configuration handlers live in this module.
- * Replace the function bodies below with real REST / WebSocket calls
- * against your backend trading engine without modifying UI components.
+ * The UI components consume the typed contracts exported here. Every function
+ * below talks to the same-origin `/api` surface (Vite proxies it in dev, and the
+ * FastAPI container serves both the API and the built PWA in production).
  */
 
 export type TradingEnvironment = 'practice' | 'live';
@@ -272,461 +270,454 @@ const PAIR_MARKET_SPECS: Record<
 };
 
 // -----------------------------------------------------------------------------
-// Internal Mock State Store (simulates persistent server state during session)
+// Backend transport + mapping helpers
 // -----------------------------------------------------------------------------
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/$/, '');
+const API_ROOT = `${API_BASE}/api`;
+const priceCache = new Map<CurrencyPair, number>();
 
-const ACCOUNT_LEVERAGE = 50; // 50:1 OANDA US/major pairs leverage
-const REFERENCE_STOP_PIPS_FOR_CAPACITY = 20;
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_ROOT}${path}`, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+  const text = await response.text();
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = text;
+    }
+  }
+  if (!response.ok) {
+    const detail =
+      (payload as { detail?: string; message?: string } | null)?.detail ??
+      (payload as { message?: string } | null)?.message ??
+      response.statusText;
+    throw new Error(typeof detail === 'string' ? detail : `Request failed (${response.status})`);
+  }
+  return payload as T;
+}
 
-let currentEnv: TradingEnvironment = 'practice';
-let killSwitchActive = false;
-let virtualBankrollCap = 100000;
-
-const envBalances: Record<
-  TradingEnvironment,
-  { balance: number; dailyRealized: number; accountId: string }
-> = {
-  practice: {
-    balance: 100000.0,
-    dailyRealized: 642.8,
-    accountId: '101-004-28491032-001',
-  },
-  live: {
-    balance: 42850.0,
-    dailyRealized: 285.4,
-    accountId: '001-004-91044718-002',
-  },
-};
-
-const BASE_POSITIONS_100K: Position[] = [
-  {
-    id: 'POS-90412',
-    pair: 'EUR_USD',
-    displayPair: 'EUR/USD',
-    direction: 'LONG',
-    units: 120000,
-    entryPrice: 1.08425,
-    currentPrice: 1.08792,
-    stopLoss: 1.0814,
-    takeProfit: 1.0912,
-    unrealizedPnl: 440.4,
-    unrealizedPips: 36.7,
-    openedAt: '2026-12-02 08:15 UTC',
-    strategyName: 'Session Breakout',
-    pipSize: 0.0001,
-    pipValueUsdPerUnit: 0.0001,
-  },
-  {
-    id: 'POS-90415',
-    pair: 'GBP_USD',
-    displayPair: 'GBP/USD',
-    direction: 'SHORT',
-    units: 80000,
-    entryPrice: 1.2694,
-    currentPrice: 1.26715,
-    stopLoss: 1.2731,
-    takeProfit: 1.2618,
-    unrealizedPnl: 180.0,
-    unrealizedPips: 22.5,
-    openedAt: '2026-12-02 12:30 UTC',
-    strategyName: 'EMA Trend + RSI Pullback',
-    pipSize: 0.0001,
-    pipValueUsdPerUnit: 0.0001,
-  },
-  {
-    id: 'POS-90419',
-    pair: 'USD_JPY',
-    displayPair: 'USD/JPY',
-    direction: 'LONG',
-    units: 100000,
-    entryPrice: 151.84,
-    currentPrice: 151.695,
-    stopLoss: 151.28,
-    takeProfit: 152.95,
-    unrealizedPnl: -95.59,
-    unrealizedPips: -14.5,
-    openedAt: '2026-12-02 13:45 UTC',
-    strategyName: 'Bollinger Mean Reversion',
-    pipSize: 0.01,
-    pipValueUsdPerUnit: 0.0000659,
-  },
-];
-
-function scalePositionsForBankroll(bankroll: number): Position[] {
-  const ratio = bankroll / 100000;
-  return BASE_POSITIONS_100K.map((p) => {
-    const rawUnits = p.units * ratio;
-    const step = rawUnits >= 10000 ? 1000 : rawUnits >= 1000 ? 100 : 10;
-    const scaledUnits = Math.max(100, Math.round(rawUnits / step) * step);
-    const nextPnl = Number((p.unrealizedPips * scaledUnits * p.pipValueUsdPerUnit).toFixed(2));
-    return {
-      ...p,
-      units: scaledUnits,
-      unrealizedPnl: nextPnl,
-    };
+function post<T>(path: string, body?: unknown): Promise<T> {
+  return api<T>(path, {
+    method: 'POST',
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
 }
 
-let positions: Position[] = scalePositionsForBankroll(virtualBankrollCap);
-
-let tradeLogs: TradeLog[] = [
-  {
-    id: 'TRD-88421',
-    timestamp: '2026-12-02 14:12:08',
-    pair: 'EUR_USD',
-    displayPair: 'EUR/USD',
-    direction: 'LONG',
-    strategyName: 'Session Breakout',
-    units: 100000,
-    entryPrice: 1.0811,
-    exitPrice: 1.08535,
-    pips: 42.5,
-    pnl: 425.0,
-    status: 'CLOSED_TP',
-  },
-  {
-    id: 'TRD-88418',
-    timestamp: '2026-12-02 11:45:22',
-    pair: 'USD_CAD',
-    displayPair: 'USD/CAD',
-    direction: 'SHORT',
-    strategyName: 'Bollinger Mean Reversion',
-    units: 90000,
-    entryPrice: 1.3948,
-    exitPrice: 1.3919,
-    pips: 29.0,
-    pnl: 187.52,
-    status: 'CLOSED_TP',
-  },
-  {
-    id: 'TRD-88412',
-    timestamp: '2026-12-02 09:05:44',
-    pair: 'GBP_USD',
-    displayPair: 'GBP/USD',
-    direction: 'LONG',
-    strategyName: 'EMA Trend + RSI Pullback',
-    units: 75000,
-    entryPrice: 1.2718,
-    exitPrice: 1.2696,
-    pips: -22.0,
-    pnl: -165.0,
-    status: 'CLOSED_SL',
-  },
-  {
-    id: 'TRD-88407',
-    timestamp: '2026-12-01 16:30:03',
-    pair: 'USD_JPY',
-    displayPair: 'USD/JPY',
-    direction: 'SHORT',
-    strategyName: 'Session Breakout',
-    units: 100000,
-    entryPrice: 152.32,
-    exitPrice: 151.78,
-    pips: 54.0,
-    pnl: 355.8,
-    status: 'CLOSED_TP',
-  },
-  {
-    id: 'TRD-88399',
-    timestamp: '2026-12-01 13:18:51',
-    pair: 'EUR_USD',
-    displayPair: 'EUR/USD',
-    direction: 'SHORT',
-    strategyName: 'EMA Trend + RSI Pullback',
-    units: 110000,
-    entryPrice: 1.0869,
-    exitPrice: 1.0844,
-    pips: 25.0,
-    pnl: 275.0,
-    status: 'FILLED',
-  },
-  {
-    id: 'TRD-88392',
-    timestamp: '2026-12-01 08:02:17',
-    pair: 'GBP_USD',
-    displayPair: 'GBP/USD',
-    direction: 'LONG',
-    strategyName: 'Session Breakout',
-    units: 80000,
-    entryPrice: 1.2665,
-    exitPrice: 1.2649,
-    pips: -16.0,
-    pnl: -128.0,
-    status: 'CLOSED_SL',
-  },
-];
-
-let bots: BotConfig[] = [
-  {
-    id: 'BOT-01',
-    name: 'LDN Open Breakout Alpha',
-    strategy: 'SESSION_BREAKOUT',
-    strategyLabel: 'Session Breakout',
-    pair: 'EUR_USD',
-    displayPair: 'EUR/USD',
-    timeframe: 'M15',
-    sessionFilter: 'LONDON_OPEN',
-    sessionLabel: 'London Open',
-    sharpeRatio: 2.18,
-    oosSharpeRatio: 1.94,
-    maxDrawdownPercent: 3.8,
-    winRatePercent: 61.4,
-    profitFactor: 1.86,
-    backtestReturnPercent: 28.4,
-    deployed: true,
-    status: 'RUNNING',
-    livePnl: 1420.6,
-    tradesThisWeek: 9,
-    lastSignalAt: '14:15 UTC',
-    params: { slAtr: 1.5, tpAtr: 2.8, riskPercent: 0.75 },
-  },
-  {
-    id: 'BOT-02',
-    name: 'Overlap Trend Pullback v2',
-    strategy: 'EMA_TREND_RSI_PULLBACK',
-    strategyLabel: 'EMA Trend + RSI Pullback',
-    pair: 'GBP_USD',
-    displayPair: 'GBP/USD',
-    timeframe: 'H1',
-    sessionFilter: 'LONDON_NY_OVERLAP',
-    sessionLabel: 'London/NY Overlap',
-    sharpeRatio: 1.87,
-    oosSharpeRatio: 1.62,
-    maxDrawdownPercent: 4.5,
-    winRatePercent: 57.2,
-    profitFactor: 1.68,
-    backtestReturnPercent: 22.1,
-    deployed: true,
-    status: 'RUNNING',
-    livePnl: 865.2,
-    tradesThisWeek: 6,
-    lastSignalAt: '12:30 UTC',
-    params: { slAtr: 1.8, tpAtr: 3.2, riskPercent: 1.0 },
-  },
-  {
-    id: 'BOT-03',
-    name: 'JPY Mean Reversion Guard',
-    strategy: 'BOLLINGER_MEAN_REVERSION',
-    strategyLabel: 'Bollinger Mean Reversion',
-    pair: 'USD_JPY',
-    displayPair: 'USD/JPY',
-    timeframe: 'H1',
-    sessionFilter: 'ALL_HOURS',
-    sessionLabel: 'All Hours',
-    sharpeRatio: 1.74,
-    oosSharpeRatio: 1.51,
-    maxDrawdownPercent: 5.1,
-    winRatePercent: 64.8,
-    profitFactor: 1.59,
-    backtestReturnPercent: 19.6,
-    deployed: true,
-    status: 'RUNNING',
-    livePnl: 260.21,
-    tradesThisWeek: 11,
-    lastSignalAt: '13:45 UTC',
-    params: { slAtr: 2.0, tpAtr: 2.2, riskPercent: 0.5 },
-  },
-  {
-    id: 'BOT-04',
-    name: 'CAD H4 Structural Breakout',
-    strategy: 'SESSION_BREAKOUT',
-    strategyLabel: 'Session Breakout',
-    pair: 'USD_CAD',
-    displayPair: 'USD/CAD',
-    timeframe: 'H4',
-    sessionFilter: 'LONDON_NY_OVERLAP',
-    sessionLabel: 'London/NY Overlap',
-    sharpeRatio: 1.52,
-    oosSharpeRatio: 1.38,
-    maxDrawdownPercent: 6.2,
-    winRatePercent: 53.5,
-    profitFactor: 1.44,
-    backtestReturnPercent: 15.8,
-    deployed: false,
-    status: 'PAUSED',
-    livePnl: 0,
-    tradesThisWeek: 0,
-    lastSignalAt: 'Paused',
-    params: { slAtr: 1.6, tpAtr: 3.0, riskPercent: 0.75 },
-  },
-];
-
-let riskGuardrails: RiskGuardrails = {
-  maxRiskPerTradePercent: 1.0,
-  dailyMaxDrawdownCutoffPercent: 3.0,
-  maxConcurrentCorrelatedPairs: 1,
-  newsFilterEnabled: true,
-  newsPauseMinutesBefore: 30,
-  newsPauseMinutesAfter: 15,
-};
-
-let brokerConfig: BrokerConfig = {
-  oandaEnv: 'practice',
-  oandaAccountId: '101-004-28491032-001',
-  oandaAccessToken: '8f4c9a2e71b3d05e6a4f912c8e7d3b1a-5c2e9f01a8d4b7e2c3f6a1d9e0b4c7a2',
-  restEndpoint: 'https://api-fxpractice.oanda.com/v3',
-  streamEndpoint: 'https://stream-fxpractice.oanda.com/v3',
-};
-
-const UPCOMING_NEWS: EconomicEvent[] = [
-  {
-    id: 'EVT-1',
-    title: 'US Non-Farm Payrolls (NFP)',
-    currency: 'USD',
-    impact: 'HIGH',
-    scheduledUtc: '2026-12-04 13:30 UTC',
-    countdown: 'In 2d 02h',
-  },
-  {
-    id: 'EVT-2',
-    title: 'FOMC Interest Rate Decision & Press Conf.',
-    currency: 'USD',
-    impact: 'HIGH',
-    scheduledUtc: '2026-12-16 19:00 UTC',
-    countdown: 'In 14d 08h',
-  },
-  {
-    id: 'EVT-3',
-    title: 'ECB Monetary Policy Statement',
-    currency: 'EUR',
-    impact: 'HIGH',
-    scheduledUtc: '2026-12-17 13:15 UTC',
-    countdown: 'In 15d 02h',
-  },
-  {
-    id: 'EVT-4',
-    title: 'BoE Bank Rate & MPC Vote',
-    currency: 'GBP',
-    impact: 'HIGH',
-    scheduledUtc: '2026-12-17 12:00 UTC',
-    countdown: 'In 15d 01h',
-  },
-];
-
-// -----------------------------------------------------------------------------
-// Helper Calculations
-// -----------------------------------------------------------------------------
-
-function getLivePairPrice(pair: CurrencyPair): number {
-  const existing = positions.find((p) => p.pair === pair);
-  return existing ? existing.currentPrice : PAIR_MARKET_SPECS[pair].price;
+function put<T>(path: string, body?: unknown): Promise<T> {
+  return api<T>(path, {
+    method: 'PUT',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
 }
 
-function positionNotionalUsd(pair: CurrencyPair, units: number, price: number): number {
-  return pair.startsWith('USD_') ? units : units * price;
+function asPair(instrument: string): CurrencyPair {
+  if (instrument in PAIR_LABELS) return instrument as CurrencyPair;
+  return 'EUR_USD';
 }
 
-function computeAccountSummary(): AccountSummary {
-  const base = envBalances[currentEnv];
-  const openPnl = positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
-  const nav = base.balance + openPnl;
-  const dailyPnl = base.dailyRealized + openPnl;
-  const dailyPnlPercent = base.balance > 0 ? (dailyPnl / base.balance) * 100 : 0;
+function displayPair(pair: CurrencyPair): string {
+  return PAIR_LABELS[pair];
+}
 
-  const notionalUsd = positions.reduce(
-    (sum, p) => sum + positionNotionalUsd(p.pair, p.units, p.currentPrice),
-    0
-  );
-  const marginUsed = notionalUsd / ACCOUNT_LEVERAGE;
-  const marginAvailable = Math.max(0, nav - marginUsed);
-  const marginUsedPercent = nav > 0 ? Math.min(100, (marginUsed / nav) * 100) : 0;
+function pipSizeFor(pair: CurrencyPair): number {
+  return pair === 'USD_JPY' ? 0.01 : 0.0001;
+}
 
-  // Max Next Trade Capacity: minimum of (active risk-per-trade rule at 20-pip EUR/USD stop)
-  // and (Free Margin * leverage buying power)
-  const eurUsdPrice = getLivePairPrice('EUR_USD');
-  const activeRiskPct = riskGuardrails.maxRiskPerTradePercent;
-  const riskBudgetUsd = Math.max(0, nav * (activeRiskPct / 100));
-  const riskRuleUnits = Math.floor(riskBudgetUsd / (REFERENCE_STOP_PIPS_FOR_CAPACITY * 0.0001));
-  const freeMarginNotionalCap = marginAvailable * ACCOUNT_LEVERAGE;
-  const marginCapUnits = Math.floor(freeMarginNotionalCap / eurUsdPrice);
+function pipValueUsdPerUnit(pair: CurrencyPair, price: number): number {
+  const spec = PAIR_MARKET_SPECS[pair];
+  if (pair.endsWith('_USD')) return spec.pipSize;
+  return spec.pipSize / Math.max(price, 1e-9);
+}
 
-  const limitingFactor: 'RISK_RULE' | 'FREE_MARGIN' =
-    marginCapUnits < riskRuleUnits ? 'FREE_MARGIN' : 'RISK_RULE';
-  const maxNextTradeUnits = Math.max(0, Math.min(riskRuleUnits, marginCapUnits));
-  const maxNextTradeNotionalUsd = Number((maxNextTradeUnits * eurUsdPrice).toFixed(2));
+function notionalUsdPerUnit(pair: CurrencyPair, price: number): number {
+  return pair.startsWith('USD_') ? 1 : price;
+}
 
-  const winningLogs = tradeLogs.filter((t) => t.pnl > 0).length;
-  const winRate = tradeLogs.length > 0 ? (winningLogs / tradeLogs.length) * 100 : 0;
-  const activeBotsCount = killSwitchActive
-    ? 0
-    : bots.filter((b) => b.deployed && b.status === 'RUNNING').length;
+function fallbackPrice(pair: CurrencyPair): number {
+  return priceCache.get(pair) ?? PAIR_MARKET_SPECS[pair].price;
+}
+
+function formatTimestamp(value?: string | null): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function strategyToBackend(strategy: StrategyType): string {
+  switch (strategy) {
+    case 'EMA_TREND_RSI_PULLBACK':
+      return 'ema_rsi_pullback';
+    case 'BOLLINGER_MEAN_REVERSION':
+      return 'bollinger_mean_reversion';
+    default:
+      return 'session_breakout';
+  }
+}
+
+function strategyFromBackend(strategy: string): StrategyType {
+  switch (strategy) {
+    case 'ema_rsi_pullback':
+      return 'EMA_TREND_RSI_PULLBACK';
+    case 'bollinger_mean_reversion':
+      return 'BOLLINGER_MEAN_REVERSION';
+    default:
+      return 'SESSION_BREAKOUT';
+  }
+}
+
+function sessionToBackend(session: SessionFilter): string {
+  switch (session) {
+    case 'LONDON_OPEN':
+      return 'london_open';
+    case 'LONDON_NY_OVERLAP':
+      return 'london_ny_overlap';
+    default:
+      return 'all';
+  }
+}
+
+function sessionFromBackend(session: string): SessionFilter {
+  switch (session) {
+    case 'london_open':
+      return 'LONDON_OPEN';
+    case 'london_ny_overlap':
+      return 'LONDON_NY_OVERLAP';
+    default:
+      return 'ALL_HOURS';
+  }
+}
+
+interface BackendAccount {
+  environment?: string;
+  accountId?: string;
+  currency?: string;
+  balance?: number;
+  nav?: number;
+  effectiveBalance?: number;
+  effectiveNav?: number;
+  unrealizedPl?: number;
+  marginAvailable?: number;
+  marginUsed?: number;
+  effectiveMarginAvailable?: number;
+  effectiveMarginUsed?: number;
+  leverage?: number;
+  virtualBankrollCap?: number | null;
+  maxNextTradeUnits?: number;
+  maxNextTradeNotionalUsd?: number;
+  maxNextTradeRiskUsd?: number;
+  maxNextTradeLimitingFactor?: 'RISK_RULE' | 'FREE_MARGIN';
+  activeRiskPercent?: number;
+  dailyPnl?: number;
+  dailyPnlPercent?: number;
+  winRate?: number;
+  activeBotsCount?: number;
+  totalBotsCount?: number;
+  killSwitch?: boolean;
+}
+
+interface BackendPosition {
+  id: string;
+  instrument: string;
+  type: 'LONG' | 'SHORT';
+  units: number;
+  openPrice: number;
+  currentPrice: number;
+  unrealizedPl?: number;
+  marginUsed?: number;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  openedAt?: string | null;
+}
+
+interface BackendTradeLog {
+  id: string;
+  timestamp: string;
+  instrument: string;
+  direction: 'buy' | 'sell';
+  units: number;
+  entryPrice?: number | null;
+  exitPrice?: number | null;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  pnl?: number | null;
+  status: 'submitted' | 'filled' | 'closed' | 'rejected' | 'cancelled';
+  reason?: string | null;
+  strategy?: string | null;
+  source?: string;
+  environment?: string;
+}
+
+interface BackendBotConfig {
+  id: string;
+  name: string;
+  strategy: string;
+  instrument: string;
+  granularity: Timeframe;
+  enabled: boolean;
+  riskPercent: number;
+  session: string;
+  atrStopMultiplier: number;
+  atrTakeProfitMultiplier: number;
+  spreadPips: number;
+}
+
+interface BackendBotStatus {
+  running?: boolean;
+  killSwitch?: boolean;
+  connected?: boolean;
+  workerState?: string;
+  lastSignal?: { barTime?: string } | null;
+}
+
+interface BackendSettings {
+  environment: TradingEnvironment;
+  accountId: string;
+  tokenConfigured?: boolean;
+  tokenPreview?: string | null;
+  virtualBankrollCap: number;
+  killSwitch: boolean;
+  riskPercent: number;
+  dailyMaxDrawdownPct: number;
+  maxConcurrentUsdPairs: number;
+  newsFilterEnabled?: boolean;
+  newsPauseMinutesBefore?: number;
+  newsPauseMinutesAfter?: number;
+}
+
+function mapAccount(raw: BackendAccount): AccountSummary {
+  const balance = Number(raw.effectiveBalance ?? raw.balance ?? 0);
+  const nav = Number(raw.effectiveNav ?? raw.nav ?? balance);
+  const marginAvailable = Number(raw.effectiveMarginAvailable ?? raw.marginAvailable ?? 0);
+  const marginUsed = Number(raw.effectiveMarginUsed ?? raw.marginUsed ?? 0);
+  return {
+    environment: raw.environment === 'live' ? 'live' : 'practice',
+    accountId: raw.accountId ?? 'DEMO-000-000-000',
+    currency: raw.currency ?? 'USD',
+    balance,
+    nav,
+    equity: nav,
+    openPnl: nav - balance,
+    dailyPnl: Number(raw.dailyPnl ?? 0),
+    dailyPnlPercent: Number(raw.dailyPnlPercent ?? 0),
+    marginAvailable,
+    marginUsed,
+    marginUsedPercent: nav > 0 ? Math.min(100, (marginUsed / nav) * 100) : 0,
+    leverage: Number(raw.leverage ?? 30),
+    virtualBankrollCap: Number(raw.virtualBankrollCap ?? balance),
+    maxNextTradeUnits: Number(raw.maxNextTradeUnits ?? 0),
+    maxNextTradeNotionalUsd: Number(raw.maxNextTradeNotionalUsd ?? 0),
+    maxNextTradeRiskUsd: Number(raw.maxNextTradeRiskUsd ?? 0),
+    maxNextTradeLimitingFactor: raw.maxNextTradeLimitingFactor ?? 'FREE_MARGIN',
+    activeRiskPercent: Number(raw.activeRiskPercent ?? 0),
+    winRate: Number(raw.winRate ?? 0),
+    activeBotsCount: Number(raw.activeBotsCount ?? 0),
+    totalBotsCount: Number(raw.totalBotsCount ?? 0),
+    killSwitchActive: Boolean(raw.killSwitch),
+  };
+}
+
+function mapPosition(raw: BackendPosition): Position {
+  const pair = asPair(raw.instrument);
+  const pipSize = pipSizeFor(pair);
+  const pipValue = pipValueUsdPerUnit(pair, raw.currentPrice);
+  const direction = raw.type === 'SHORT' ? 'SHORT' : 'LONG';
+  const signedDiff =
+    direction === 'LONG'
+      ? raw.currentPrice - raw.openPrice
+      : raw.openPrice - raw.currentPrice;
+  const pips = signedDiff / pipSize;
+  const pnl = Number(raw.unrealizedPl ?? pips * raw.units * pipValue);
+  const defaultStop = direction === 'LONG' ? raw.openPrice - 20 * pipSize : raw.openPrice + 20 * pipSize;
+  const defaultTarget = direction === 'LONG' ? raw.openPrice + 40 * pipSize : raw.openPrice - 40 * pipSize;
+  return {
+    id: raw.id,
+    pair,
+    displayPair: displayPair(pair),
+    direction,
+    units: Math.abs(Number(raw.units)),
+    entryPrice: Number(raw.openPrice),
+    currentPrice: Number(raw.currentPrice),
+    stopLoss: Number(raw.stopLoss ?? defaultStop),
+    takeProfit: Number(raw.takeProfit ?? defaultTarget),
+    unrealizedPnl: pnl,
+    unrealizedPips: pips,
+    openedAt: formatTimestamp(raw.openedAt),
+    strategyName: 'OANDA Position',
+    pipSize,
+    pipValueUsdPerUnit: pipValue,
+  };
+}
+
+function mapTradeLog(raw: BackendTradeLog): TradeLog {
+  const pair = asPair(raw.instrument);
+  const pipSize = pipSizeFor(pair);
+  const direction = raw.direction === 'buy' ? 'LONG' : 'SHORT';
+  const entry = Number(raw.entryPrice ?? 0);
+  const exit = Number(raw.exitPrice ?? raw.entryPrice ?? 0);
+  const signedDiff =
+    raw.exitPrice != null ? (direction === 'LONG' ? exit - entry : entry - exit) : 0;
+  const pips = signedDiff / pipSize;
+  const pipValue = pipValueUsdPerUnit(pair, exit || entry || fallbackPrice(pair));
+  const pnl = Number(raw.pnl ?? pips * Number(raw.units) * pipValue);
+
+  let status: TradeLog['status'];
+  if (raw.status === 'rejected' || raw.status === 'cancelled') {
+    status = 'REJECTED';
+  } else if (raw.status === 'closed') {
+    status = raw.source === 'manual' ? 'MANUAL_CLOSE' : pnl >= 0 ? 'CLOSED_TP' : 'CLOSED_SL';
+  } else {
+    status = 'FILLED';
+  }
 
   return {
-    environment: currentEnv,
-    accountId: base.accountId,
-    currency: 'USD',
-    balance: Number(base.balance.toFixed(2)),
-    nav: Number(nav.toFixed(2)),
-    equity: Number(nav.toFixed(2)),
-    openPnl: Number(openPnl.toFixed(2)),
-    dailyPnl: Number(dailyPnl.toFixed(2)),
-    dailyPnlPercent: Number(dailyPnlPercent.toFixed(2)),
-    marginAvailable: Number(marginAvailable.toFixed(2)),
-    marginUsed: Number(marginUsed.toFixed(2)),
-    marginUsedPercent: Number(marginUsedPercent.toFixed(1)),
-    leverage: ACCOUNT_LEVERAGE,
-    virtualBankrollCap,
-    maxNextTradeUnits,
-    maxNextTradeNotionalUsd,
-    maxNextTradeRiskUsd: Number(riskBudgetUsd.toFixed(2)),
-    maxNextTradeLimitingFactor: limitingFactor,
-    activeRiskPercent: activeRiskPct,
-    winRate: Number(winRate.toFixed(1)),
-    activeBotsCount,
-    totalBotsCount: bots.length,
-    killSwitchActive,
+    id: raw.id,
+    timestamp: formatTimestamp(raw.timestamp),
+    pair,
+    displayPair: displayPair(pair),
+    direction,
+    strategyName: raw.strategy ? STRATEGY_LABELS[strategyFromBackend(raw.strategy)] : 'Manual Order',
+    units: Math.abs(Number(raw.units)),
+    entryPrice: entry,
+    exitPrice: exit,
+    pips,
+    pnl,
+    status,
   };
 }
 
-function seededRandom(seed: number): () => number {
-  let s = seed % 2147483647;
-  if (s <= 0) s += 2147483646;
-  return () => {
-    s = (s * 16807) % 2147483647;
-    return (s - 1) / 2147483646;
+function mapBot(raw: BackendBotConfig, status: BackendBotStatus | null): BotConfig {
+  const pair = asPair(raw.instrument);
+  const strategy = strategyFromBackend(raw.strategy);
+  const enabled = Boolean(raw.enabled);
+  const killSwitch = Boolean(status?.killSwitch);
+  const botStatus: BotConfig['status'] = !enabled
+    ? 'PAUSED'
+    : killSwitch
+    ? 'STOPPED_KILL_SWITCH'
+    : 'RUNNING';
+  const lastSignal = status?.lastSignal?.barTime
+    ? formatTimestamp(status.lastSignal.barTime).slice(11, 16)
+    : enabled
+    ? 'Awaiting tick'
+    : 'Paused';
+  return {
+    id: raw.id,
+    name: raw.name,
+    strategy,
+    strategyLabel: STRATEGY_LABELS[strategy],
+    pair,
+    displayPair: displayPair(pair),
+    timeframe: raw.granularity,
+    sessionFilter: sessionFromBackend(raw.session),
+    sessionLabel:
+      raw.session === 'london_open'
+        ? 'London Open'
+        : raw.session === 'london_ny_overlap'
+        ? 'London/NY Overlap'
+        : 'All Hours',
+    sharpeRatio: 0,
+    oosSharpeRatio: 0,
+    maxDrawdownPercent: 0,
+    winRatePercent: 0,
+    profitFactor: 0,
+    backtestReturnPercent: 0,
+    deployed: enabled,
+    status: botStatus,
+    livePnl: 0,
+    tradesThisWeek: 0,
+    lastSignalAt: lastSignal,
+    params: {
+      slAtr: Number(raw.atrStopMultiplier),
+      tpAtr: Number(raw.atrTakeProfitMultiplier),
+      riskPercent: Number(raw.riskPercent),
+    },
   };
 }
 
-function hashString(str: string): number {
-  let hash = 5381;
-  for (let i = 0; i < str.length; i++) {
-    hash = (hash * 33) ^ str.charCodeAt(i);
+function mapSettings(raw: BackendSettings): BrokerConfig {
+  const live = raw.environment === 'live';
+  return {
+    oandaEnv: live ? 'live' : 'practice',
+    oandaAccountId: raw.accountId ?? '',
+    // Never send the stored token back to the browser. The backend preserves it
+    // when the field is left blank on save.
+    oandaAccessToken: '',
+    restEndpoint: live
+      ? 'https://api-fxtrade.oanda.com/v3'
+      : 'https://api-fxpractice.oanda.com/v3',
+    streamEndpoint: live
+      ? 'https://stream-fxtrade.oanda.com/v3'
+      : 'https://stream-fxpractice.oanda.com/v3',
+  };
+}
+
+async function refreshPrices(): Promise<void> {
+  try {
+    const data = await api<{
+      prices?: Record<string, { mid?: number }>;
+    }>('/prices');
+    for (const [symbol, quote] of Object.entries(data.prices ?? {})) {
+      const pair = asPair(symbol);
+      if (quote?.mid) priceCache.set(pair, Number(quote.mid));
+    }
+  } catch {
+    // Pricing is best-effort; account/position data remains authoritative.
   }
-  return Math.abs(hash) + 17;
+}
+
+function equityLabel(range: ChartTimeRange, timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return timestamp;
+  if (range === '1D') {
+    return `${String(date.getUTCHours()).padStart(2, '0')}:00`;
+  }
+  if (range === 'ALL') {
+    return date.toLocaleDateString('en-US', {
+      month: 'short',
+      year: '2-digit',
+      timeZone: 'UTC',
+    });
+  }
+  return date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
 }
 
 // -----------------------------------------------------------------------------
-// Public Service Functions
+// Account, equity, positions and virtual bankroll
 // -----------------------------------------------------------------------------
 
 export async function fetchAccountSummary(): Promise<AccountSummary> {
-  await delay(60);
-  return computeAccountSummary();
+  await refreshPrices();
+  const raw = await api<BackendAccount>('/account/summary');
+  return mapAccount(raw);
 }
 
 export async function updateVirtualBankrollCap(amount: number): Promise<{
   account: AccountSummary;
   positions: Position[];
 }> {
-  await delay(140);
   const sanitized = Math.max(100, Math.min(10000000, Math.round(amount)));
-  virtualBankrollCap = sanitized;
-
-  if (currentEnv === 'practice') {
-    const scale = sanitized / 100000;
-    envBalances.practice.balance = Number(sanitized.toFixed(2));
-    envBalances.practice.dailyRealized = Number((642.8 * scale).toFixed(2));
-    if (positions.length > 0) {
-      positions = scalePositionsForBankroll(sanitized);
-    }
-  }
-
-  return {
-    account: computeAccountSummary(),
-    positions: positions.map((p) => ({ ...p })),
-  };
+  await post<BackendAccount>('/bankroll/cap', {
+    cap: sanitized,
+    resetBaseline: true,
+  });
+  const [account, positions] = await Promise.all([
+    fetchAccountSummary(),
+    fetchOpenPositions(),
+  ]);
+  return { account, positions };
 }
 
 export async function resetPracticeBalance(): Promise<{
@@ -734,33 +725,36 @@ export async function resetPracticeBalance(): Promise<{
   positions: Position[];
   tradeLogs: TradeLog[];
 }> {
-  await delay(200);
-  envBalances.practice.balance = Number(virtualBankrollCap.toFixed(2));
-  envBalances.practice.dailyRealized = 0;
-  positions = [];
-
-  return {
-    account: computeAccountSummary(),
-    positions: [],
-    tradeLogs: tradeLogs.map((t) => ({ ...t })),
-  };
+  await post('/practice/reset');
+  const [account, positions, tradeLogs] = await Promise.all([
+    fetchAccountSummary(),
+    fetchOpenPositions(),
+    fetchTradeLogs(),
+  ]);
+  return { account, positions, tradeLogs };
 }
 
 export function calculateOrderSizing(
   req: OrderSizingRequest,
   accountSnapshot?: AccountSummary
 ): OrderSizingPreview {
-  const acct = accountSnapshot ?? computeAccountSummary();
+  const acct = accountSnapshot ?? {
+    nav: 0,
+    activeRiskPercent: 1,
+    marginAvailable: 0,
+    marginUsed: 0,
+    leverage: 30,
+  } as AccountSummary;
   const spec = PAIR_MARKET_SPECS[req.pair];
-  const refPrice = getLivePairPrice(req.pair);
+  const refPrice = fallbackPrice(req.pair);
   const stopPips = Math.max(1, req.stopLossPips);
   const riskPct = req.riskPercent ?? acct.activeRiskPercent;
 
   const dollarRisk = Math.max(0, acct.nav * (riskPct / 100));
-  const riskPerUnitUsd = stopPips * spec.pipValueUsdPerUnit;
+  const riskPerUnitUsd = stopPips * pipValueUsdPerUnit(req.pair, refPrice);
   const idealUnits = riskPerUnitUsd > 0 ? Math.floor(dollarRisk / riskPerUnitUsd) : 0;
 
-  const unitNotionalMultiplier = req.pair.startsWith('USD_') ? 1 : refPrice;
+  const unitNotionalMultiplier = notionalUsdPerUnit(req.pair, refPrice);
   const maxAllowedUnitsByMargin = Math.max(
     0,
     Math.floor((acct.marginAvailable * acct.leverage) / unitNotionalMultiplier)
@@ -812,133 +806,74 @@ export async function placeSimulatedOrder(req: OrderSizingRequest): Promise<{
   positions: Position[];
   account: AccountSummary;
 }> {
-  await delay(240);
-  const preview = calculateOrderSizing(req);
-  if (preview.recommendedUnits <= 0 || preview.exceedsFreeMargin) {
-    throw new Error('Insufficient free margin for this order.');
+  const direction = req.direction === 'LONG' ? 'buy' : 'sell';
+  const preview = await post<{
+    recommendedUnits?: number;
+    valid?: boolean;
+    reasons?: string[];
+    takeProfitPips?: number;
+  }>('/trade/preview', {
+    instrument: req.pair,
+    direction,
+    riskPercent: req.riskPercent,
+    stopLossPips: req.stopLossPips,
+    takeProfitPips: req.stopLossPips * 2,
+  });
+  const units = Number(preview.recommendedUnits ?? 0);
+  if (units <= 0) {
+    throw new Error(
+      (preview.reasons ?? []).join(' ') || 'No position size satisfies the risk and margin limits.'
+    );
   }
 
-  const spec = PAIR_MARKET_SPECS[req.pair];
-  const now = new Date();
-  const stamp = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    now.getUTCDate()
-  ).padStart(2, '0')} ${String(now.getUTCHours()).padStart(2, '0')}:${String(
-    now.getUTCMinutes()
-  ).padStart(2, '0')} UTC`;
+  const result = await post<{
+    accepted?: boolean;
+    message?: string;
+    trade?: { id?: string };
+  }>('/trade/execute', {
+    instrument: req.pair,
+    direction,
+    units,
+    stopLossPips: req.stopLossPips,
+    takeProfitPips: Number(preview.takeProfitPips ?? req.stopLossPips * 2),
+    riskPercent: req.riskPercent,
+    strategy: 'manual',
+    confirm: true,
+  });
+  if (!result.accepted) {
+    throw new Error(result.message || 'Order rejected by backend guardrails.');
+  }
 
-  const newPos: Position = {
-    id: `POS-${Math.floor(90500 + Math.random() * 499)}`,
-    pair: req.pair,
-    displayPair: PAIR_LABELS[req.pair],
-    direction: req.direction,
-    units: preview.recommendedUnits,
-    entryPrice: preview.referencePrice,
-    currentPrice: preview.referencePrice,
-    stopLoss: preview.stopLossPrice,
-    takeProfit: preview.takeProfitPrice,
-    unrealizedPnl: 0,
-    unrealizedPips: 0,
-    openedAt: stamp,
-    strategyName: 'Manual Sized Ticket',
-    pipSize: spec.pipSize,
-    pipValueUsdPerUnit: spec.pipValueUsdPerUnit,
-  };
-
-  positions = [newPos, ...positions];
-
-  return {
-    position: newPos,
-    positions: positions.map((p) => ({ ...p })),
-    account: computeAccountSummary(),
-  };
+  const [positions, account] = await Promise.all([
+    fetchOpenPositions(),
+    fetchAccountSummary(),
+  ]);
+  const target =
+    positions.find(
+      (position) =>
+        position.pair === req.pair && position.direction === req.direction
+    ) ?? positions[0];
+  if (!target) {
+    throw new Error('Order was accepted but no open position was returned.');
+  }
+  return { position: target, positions, account };
 }
 
 export async function fetchEquityHistory(range: ChartTimeRange): Promise<EquityCurvePoint[]> {
-  await delay(90);
-  const summary = computeAccountSummary();
-  const baseEquity = Math.max(100, summary.nav);
-
-  const counts: Record<ChartTimeRange, number> = {
-    '1D': 24,
-    '1W': 28,
-    '1M': 30,
-    ALL: 48,
-  };
-
-  const count = counts[range];
-  const rand = seededRandom(hashString(`${currentEnv}-${range}-${virtualBankrollCap}-curve`));
-
-  const totalGrowthFactor: Record<ChartTimeRange, number> = {
-    '1D': 0.011,
-    '1W': 0.034,
-    '1M': 0.089,
-    ALL: 0.245,
-  };
-
-  const startEquity = baseEquity / (1 + totalGrowthFactor[range]);
-  const rawSeries: number[] = [];
-  let running = startEquity;
-  const stepDrift = (baseEquity - startEquity) / count;
-  const volatility =
-    baseEquity *
-    (range === '1D' ? 0.0018 : range === '1W' ? 0.0042 : range === '1M' ? 0.0068 : 0.011);
-
-  for (let i = 0; i < count; i++) {
-    if (i === count - 1) {
-      running = baseEquity;
-    } else {
-      const shock = (rand() - 0.46) * volatility;
-      running = Math.max(startEquity * 0.88, running + stepDrift + shock);
-    }
-    rawSeries.push(running);
-  }
-
-  let peak = rawSeries[0];
-  const now = new Date('2026-12-02T15:00:00Z');
-
-  return rawSeries.map((eq, idx) => {
-    if (eq > peak) peak = eq;
-    const dd = peak > 0 ? -((peak - eq) / peak) * 100 : 0;
-    const pointDate = new Date(now);
-    let label = '';
-    if (range === '1D') {
-      pointDate.setHours(now.getHours() - (count - 1 - idx));
-      label = `${String(pointDate.getUTCHours()).padStart(2, '0')}:00`;
-    } else if (range === '1W') {
-      pointDate.setHours(now.getHours() - (count - 1 - idx) * 6);
-      label = pointDate.toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        timeZone: 'UTC',
-      });
-    } else if (range === '1M') {
-      pointDate.setDate(now.getDate() - (count - 1 - idx));
-      label = pointDate.toLocaleDateString('en-US', {
-        month: 'short',
-        day: 'numeric',
-        timeZone: 'UTC',
-      });
-    } else {
-      pointDate.setDate(now.getDate() - (count - 1 - idx) * 5);
-      label = pointDate.toLocaleDateString('en-US', {
-        month: 'short',
-        year: '2-digit',
-        timeZone: 'UTC',
-      });
-    }
-
-    return {
-      timestamp: pointDate.toISOString(),
-      label,
-      equity: Number(eq.toFixed(2)),
-      drawdownPercent: Number(dd.toFixed(2)),
-    };
-  });
+  const data = await api<{
+    points?: Array<{ timestamp: string; equity: number; drawdownPercent?: number }>;
+  }>(`/account/equity?range=${encodeURIComponent(range)}`);
+  return (data.points ?? []).map((point) => ({
+    timestamp: point.timestamp,
+    label: equityLabel(range, point.timestamp),
+    equity: Number(point.equity),
+    drawdownPercent: Number(point.drawdownPercent ?? 0),
+  }));
 }
 
 export async function fetchOpenPositions(): Promise<Position[]> {
-  await delay(60);
-  return positions.map((p) => ({ ...p }));
+  const rows = await api<BackendPosition[]>('/account/positions');
+  return rows.map(mapPosition);
 }
 
 export async function closePosition(positionId: string): Promise<{
@@ -946,46 +881,20 @@ export async function closePosition(positionId: string): Promise<{
   positions: Position[];
   account: AccountSummary;
 }> {
-  await delay(240);
-  const idx = positions.findIndex((p) => p.id === positionId);
-  if (idx === -1) {
-    throw new Error(`Position ${positionId} not found`);
+  const result = await post<{
+    accepted: boolean;
+    message: string;
+    trade: BackendTradeLog;
+    account: BackendAccount;
+    positions: BackendPosition[];
+  }>('/trade/close', { positionId });
+  if (!result.accepted) {
+    throw new Error(result.message || 'Position close was rejected.');
   }
-
-  const target = positions[idx];
-  positions = positions.filter((p) => p.id !== positionId);
-
-  envBalances[currentEnv].balance += target.unrealizedPnl;
-  envBalances[currentEnv].dailyRealized += target.unrealizedPnl;
-
-  const now = new Date();
-  const stamp = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}-${String(
-    now.getUTCDate()
-  ).padStart(2, '0')} ${String(now.getUTCHours()).padStart(2, '0')}:${String(
-    now.getUTCMinutes()
-  ).padStart(2, '0')}:${String(now.getUTCSeconds()).padStart(2, '0')}`;
-
-  const closedLog: TradeLog = {
-    id: `TRD-${Math.floor(88500 + Math.random() * 900)}`,
-    timestamp: stamp,
-    pair: target.pair,
-    displayPair: target.displayPair,
-    direction: target.direction,
-    strategyName: target.strategyName,
-    units: target.units,
-    entryPrice: target.entryPrice,
-    exitPrice: target.currentPrice,
-    pips: target.unrealizedPips,
-    pnl: target.unrealizedPnl,
-    status: 'MANUAL_CLOSE',
-  };
-
-  tradeLogs = [closedLog, ...tradeLogs];
-
   return {
-    closedLog,
-    positions: positions.map((p) => ({ ...p })),
-    account: computeAccountSummary(),
+    closedLog: mapTradeLog(result.trade),
+    positions: (result.positions ?? []).map(mapPosition),
+    account: mapAccount(result.account),
   };
 }
 
@@ -993,41 +902,180 @@ export async function restoreSamplePositions(): Promise<{
   positions: Position[];
   account: AccountSummary;
 }> {
-  await delay(180);
-  const refBankroll = currentEnv === 'practice' ? virtualBankrollCap : envBalances.live.balance;
-  positions = scalePositionsForBankroll(refBankroll);
-  return {
-    positions: positions.map((p) => ({ ...p })),
-    account: computeAccountSummary(),
-  };
+  const [positions, account] = await Promise.all([
+    fetchOpenPositions(),
+    fetchAccountSummary(),
+  ]);
+  return { positions, account };
 }
 
 export async function fetchTradeLogs(): Promise<TradeLog[]> {
-  await delay(70);
-  return tradeLogs.map((t) => ({ ...t }));
+  const rows = await api<BackendTradeLog[]>('/trades?limit=200');
+  return rows.map(mapTradeLog);
+}
+
+// -----------------------------------------------------------------------------
+// Bots, kill switch and risk guardrails
+// -----------------------------------------------------------------------------
+
+export async function fetchBots(): Promise<BotConfig[]> {
+  const [configs, status] = await Promise.all([
+    api<BackendBotConfig[]>('/bot/configs'),
+    api<BackendBotStatus>('/bot/status').catch(() => null),
+  ]);
+  return configs.map((config) => mapBot(config, status));
 }
 
 export async function toggleKillSwitch(activate: boolean): Promise<{
   account: AccountSummary;
   bots: BotConfig[];
 }> {
-  await delay(180);
-  killSwitchActive = activate;
-  bots = bots.map((b) => {
-    if (activate) {
-      return {
-        ...b,
-        status: b.deployed ? 'STOPPED_KILL_SWITCH' : 'PAUSED',
-      };
-    }
-    return {
-      ...b,
-      status: b.deployed ? 'RUNNING' : 'PAUSED',
-    };
+  await post('/bot/kill-switch', { enabled: activate });
+  const [account, bots] = await Promise.all([fetchAccountSummary(), fetchBots()]);
+  return { account, bots };
+}
+
+export async function toggleBotDeployment(
+  botId: string,
+  deploy: boolean
+): Promise<{ bots: BotConfig[]; account: AccountSummary }> {
+  await put(`/bot/configs/${encodeURIComponent(botId)}`, { enabled: deploy });
+  const [bots, account] = await Promise.all([fetchBots(), fetchAccountSummary()]);
+  return { bots, account };
+}
+
+export async function saveBacktestAsBot(result: BacktestResult): Promise<{
+  created: BotConfig;
+  bots: BotConfig[];
+}> {
+  const { request } = result;
+  const createdRaw = await post<BackendBotConfig>('/bot/configs', {
+    name: `${PAIR_LABELS[request.pair]} ${STRATEGY_LABELS[request.strategy].split(' ')[0]} (${request.timeframe})`,
+    strategy: strategyToBackend(request.strategy),
+    instrument: request.pair,
+    granularity: request.timeframe,
+    enabled: false,
+    riskPercent: request.riskPercentPerTrade,
+    session: sessionToBackend(request.sessionFilter),
+    atrStopMultiplier: request.stopLossAtrMultiplier,
+    atrTakeProfitMultiplier: request.takeProfitAtrMultiplier,
+    spreadPips: request.simulatedSpreadPips,
+  });
+  const bots = await fetchBots();
+  const created = bots.find((bot) => bot.id === createdRaw.id) ?? mapBot(createdRaw, null);
+  return { created, bots };
+}
+
+export async function fetchRiskGuardrails(): Promise<RiskGuardrails> {
+  const settings = await api<BackendSettings>('/settings');
+  return {
+    maxRiskPerTradePercent: Number(settings.riskPercent),
+    dailyMaxDrawdownCutoffPercent: Number(settings.dailyMaxDrawdownPct),
+    maxConcurrentCorrelatedPairs: Number(settings.maxConcurrentUsdPairs),
+    newsFilterEnabled: settings.newsFilterEnabled ?? true,
+    newsPauseMinutesBefore: Number(settings.newsPauseMinutesBefore ?? 30),
+    newsPauseMinutesAfter: Number(settings.newsPauseMinutesAfter ?? 15),
+  };
+}
+
+export async function updateRiskGuardrails(next: RiskGuardrails): Promise<{
+  guardrails: RiskGuardrails;
+  account: AccountSummary;
+}> {
+  await put('/settings', {
+    riskPercent: next.maxRiskPerTradePercent,
+    dailyMaxDrawdownPct: next.dailyMaxDrawdownCutoffPercent,
+    maxConcurrentUsdPairs: next.maxConcurrentCorrelatedPairs,
+    newsFilterEnabled: next.newsFilterEnabled,
+    newsPauseMinutesBefore: next.newsPauseMinutesBefore,
+    newsPauseMinutesAfter: next.newsPauseMinutesAfter,
+  });
+  const [guardrails, account] = await Promise.all([
+    fetchRiskGuardrails(),
+    fetchAccountSummary(),
+  ]);
+  return { guardrails, account };
+}
+
+export async function fetchUpcomingNewsEvents(): Promise<EconomicEvent[]> {
+  const events = await api<
+    Array<{
+      id: string;
+      title: string;
+      currency: string;
+      impact: 'HIGH' | 'MEDIUM';
+      scheduledUtc: string;
+      countdown: string;
+    }>
+  >('/news/events');
+  return events.map((event) => ({
+    id: event.id,
+    title: event.title,
+    currency: event.currency,
+    impact: event.impact,
+    scheduledUtc: `${formatTimestamp(event.scheduledUtc).slice(0, 16)} UTC`,
+    countdown: event.countdown,
+  }));
+}
+
+// -----------------------------------------------------------------------------
+// Broker connection (OANDA v20 configuration)
+// -----------------------------------------------------------------------------
+
+export async function fetchBrokerConfig(): Promise<BrokerConfig> {
+  const settings = await api<BackendSettings>('/settings');
+  return mapSettings(settings);
+}
+
+function backendEndpoint(env: TradingEnvironment): string {
+  return env === 'live'
+    ? 'https://api-fxtrade.oanda.com/v3'
+    : 'https://api-fxpractice.oanda.com/v3';
+}
+
+export async function saveBrokerConfig(next: BrokerConfig): Promise<{
+  brokerConfig: BrokerConfig;
+  account: AccountSummary;
+}> {
+  const token = next.oandaAccessToken.trim();
+  const includeToken = token.length > 0 && !token.includes('…');
+  await put('/settings', {
+    environment: next.oandaEnv,
+    accountId: next.oandaAccountId.trim(),
+    ...(includeToken ? { accessToken: token } : {}),
+  });
+  const [brokerConfig, account] = await Promise.all([
+    fetchBrokerConfig(),
+    fetchAccountSummary(),
+  ]);
+  return { brokerConfig, account };
+}
+
+export async function testOandaConnection(
+  config: BrokerConfig
+): Promise<ConnectionTestResult> {
+  const token = config.oandaAccessToken.trim();
+  const result = await post<{
+    connected: boolean;
+    latencyMs: number;
+    environment: string;
+    endpoint: string;
+    accountCurrency: string;
+    serverTimeUtc: string;
+    message: string;
+  }>('/broker/test', {
+    environment: config.oandaEnv,
+    accountId: config.oandaAccountId,
+    accessToken: token.includes('…') ? '' : token,
   });
   return {
-    account: computeAccountSummary(),
-    bots: bots.map((b) => ({ ...b })),
+    connected: Boolean(result.connected),
+    latencyMs: Number(result.latencyMs),
+    environment: result.environment === 'live' ? 'live' : 'practice',
+    endpoint: result.endpoint || backendEndpoint(config.oandaEnv),
+    accountCurrency: result.accountCurrency ?? 'USD',
+    serverTimeUtc: result.serverTimeUtc,
+    message: result.message,
   };
 }
 
@@ -1036,517 +1084,249 @@ export async function switchTradingEnvironment(env: TradingEnvironment): Promise
   brokerConfig: BrokerConfig;
   positions: Position[];
 }> {
-  await delay(200);
-  currentEnv = env;
-  const refBankroll = env === 'practice' ? virtualBankrollCap : envBalances.live.balance;
-  if (positions.length > 0) {
-    positions = scalePositionsForBankroll(refBankroll);
-  }
-  brokerConfig = {
-    ...brokerConfig,
-    oandaEnv: env,
-    oandaAccountId: envBalances[env].accountId,
-    restEndpoint:
-      env === 'live'
-        ? 'https://api-fxtrade.oanda.com/v3'
-        : 'https://api-fxpractice.oanda.com/v3',
-    streamEndpoint:
-      env === 'live'
-        ? 'https://stream-fxtrade.oanda.com/v3'
-        : 'https://stream-fxpractice.oanda.com/v3',
-  };
-  return {
-    account: computeAccountSummary(),
-    brokerConfig: { ...brokerConfig },
-    positions: positions.map((p) => ({ ...p })),
-  };
+  await put('/settings', { environment: env });
+  const [account, brokerConfig, positions] = await Promise.all([
+    fetchAccountSummary(),
+    fetchBrokerConfig(),
+    fetchOpenPositions(),
+  ]);
+  return { account, brokerConfig, positions };
 }
+
+// -----------------------------------------------------------------------------
+// Live account/position streaming (WebSocket with polling fallback)
+// -----------------------------------------------------------------------------
 
 export function subscribeMarketTicks(
   onTick: (payload: { positions: Position[]; account: AccountSummary }) => void
 ): () => void {
-  const interval = window.setInterval(() => {
-    if (positions.length === 0) return;
+  let stopped = false;
+  let socket: WebSocket | null = null;
+  let pollTimer: number | undefined;
 
-    positions = positions.map((pos) => {
-      const pipMove = (Math.random() - 0.492) * 1.9;
-      const priceDelta = pipMove * pos.pipSize;
-      const decimals = pos.pair === 'USD_JPY' ? 3 : 5;
-      const nextPrice = Number((pos.currentPrice + priceDelta).toFixed(decimals));
-
-      const signedPriceDiff =
-        pos.direction === 'LONG' ? nextPrice - pos.entryPrice : pos.entryPrice - nextPrice;
-      const nextPips = Number((signedPriceDiff / pos.pipSize).toFixed(1));
-      const nextPnl = Number((nextPips * pos.units * pos.pipValueUsdPerUnit).toFixed(2));
-
-      return {
-        ...pos,
-        currentPrice: nextPrice,
-        unrealizedPips: nextPips,
-        unrealizedPnl: nextPnl,
-      };
-    });
-
+  const emit = (account: BackendAccount, positions: BackendPosition[]) => {
+    if (stopped) return;
     onTick({
-      positions: positions.map((p) => ({ ...p })),
-      account: computeAccountSummary(),
+      positions: positions.map(mapPosition),
+      account: mapAccount(account),
     });
-  }, 2200);
-
-  return () => window.clearInterval(interval);
-}
-
-// -----------------------------------------------------------------------------
-// Walk-Forward Backtest Engine (Bankroll-Aware Parameter-Sensitive Simulation)
-// -----------------------------------------------------------------------------
-
-export async function runBacktest(request: BacktestRequest): Promise<BacktestResult> {
-  const startedAt = performance.now();
-  await delay(520);
-
-  // Exclude startingBankroll from the return-path seed so changing starting capital
-  // scales dollar equity, dollar P&L, dollar drawdown, and unit sizes proportionally!
-  const { startingBankroll: _bankroll, ...strategyKey } = request;
-  void _bankroll;
-  const startingCapital = Math.max(100, request.startingBankroll || virtualBankrollCap);
-  const rand = seededRandom(hashString(JSON.stringify(strategyKey)));
-
-  const strategyEdge: Record<
-    StrategyType,
-    { baseEdge: number; baseWinRate: number; tradeFreq: number }
-  > = {
-    SESSION_BREAKOUT: { baseEdge: 0.24, baseWinRate: 0.56, tradeFreq: 1.0 },
-    EMA_TREND_RSI_PULLBACK: { baseEdge: 0.22, baseWinRate: 0.54, tradeFreq: 0.85 },
-    BOLLINGER_MEAN_REVERSION: { baseEdge: 0.19, baseWinRate: 0.63, tradeFreq: 1.15 },
   };
 
-  const sessionBonus: Record<SessionFilter, number> = {
-    ALL_HOURS: -0.02,
-    LONDON_OPEN: 0.05,
-    LONDON_NY_OVERLAP: 0.07,
-  };
-
-  const tfTradesScale: Record<Timeframe, number> = {
-    M15: 2.3,
-    H1: 1.25,
-    H4: 0.65,
-  };
-
-  const pairVolBonus: Record<CurrencyPair, number> = {
-    EUR_USD: 0.03,
-    GBP_USD: 0.04,
-    USD_JPY: 0.02,
-    USD_CAD: 0.01,
-  };
-
-  const tfAtrPips: Record<Timeframe, number> = {
-    M15: 11,
-    H1: 19,
-    H4: 36,
-  };
-
-  const prior = strategyEdge[request.strategy];
-  const rrRatio =
-    request.takeProfitAtrMultiplier / Math.max(0.4, request.stopLossAtrMultiplier);
-  const spreadPenalty = (request.simulatedSpreadPips - 0.6) * 0.045;
-  const rrSweetSpot = Math.max(-0.08, 0.06 - Math.abs(rrRatio - 1.9) * 0.04);
-
-  const start = new Date(request.startDate || '2025-01-01');
-  const end = new Date(request.endDate || '2026-11-30');
-  const daySpan = Math.max(
-    45,
-    Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24))
-  );
-
-  const totalPoints = 64;
-  const splitIndex = Math.max(
-    12,
-    Math.min(
-      totalPoints - 8,
-      Math.round((totalPoints * request.inSampleSplitPercent) / 100)
-    )
-  );
-
-  const expectedTrades = Math.max(
-    36,
-    Math.round((daySpan / 3.2) * tfTradesScale[request.timeframe] * prior.tradeFreq)
-  );
-
-  const effectiveEdge =
-    prior.baseEdge +
-    sessionBonus[request.sessionFilter] +
-    pairVolBonus[request.pair] +
-    rrSweetSpot -
-    spreadPenalty;
-
-  let equity = startingCapital;
-  let peak = equity;
-  let maxDDPercent = 0;
-  let maxDDUsd = 0;
-  let splitEquity = startingCapital;
-
-  const isReturns: number[] = [];
-  const oosReturns: number[] = [];
-  const curve: BacktestEquityPoint[] = [];
-
-  for (let i = 0; i < totalPoints; i++) {
-    const t = i / (totalPoints - 1);
-    const pointDate = new Date(start.getTime() + t * (end.getTime() - start.getTime()));
-    const dateLabel = pointDate.toISOString().slice(0, 10);
-    const isOOS = i >= splitIndex;
-
-    const phaseEdge = isOOS ? effectiveEdge * 0.82 : effectiveEdge;
-    const periodRisk = request.riskPercentPerTrade * 0.01;
-    const noise = (rand() - 0.45) * periodRisk * 2.9;
-    const stepReturn = phaseEdge * periodRisk * 1.45 + noise;
-
-    if (i > 0) {
-      equity = Math.max(startingCapital * 0.45, equity * (1 + stepReturn));
-      if (isOOS) {
-        oosReturns.push(stepReturn);
-      } else {
-        isReturns.push(stepReturn);
+  const startPolling = () => {
+    if (stopped || pollTimer !== undefined) return;
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        const [account, positions] = await Promise.all([
+          api<BackendAccount>('/account/summary'),
+          api<BackendPosition[]>('/account/positions'),
+        ]);
+        emit(account, positions);
+      } catch {
+        // Keep the last known state; retry on the next interval.
       }
-    }
+    };
+    void poll();
+    pollTimer = window.setInterval(poll, 5000);
+  };
 
-    if (i === splitIndex - 1) {
-      splitEquity = equity;
-    }
-
-    if (equity > peak) peak = equity;
-    const ddUsd = peak - equity;
-    const ddPct = peak > 0 ? -(ddUsd / peak) * 100 : 0;
-    if (Math.abs(ddPct) > maxDDPercent) maxDDPercent = Math.abs(ddPct);
-    if (ddUsd > maxDDUsd) maxDDUsd = ddUsd;
-
-    const isVal = !isOOS || i === splitIndex ? Number(equity.toFixed(2)) : null;
-    const oosVal = isOOS || i === splitIndex - 1 ? Number(equity.toFixed(2)) : null;
-
-    curve.push({
-      date: dateLabel,
-      inSampleEquity: isVal,
-      outOfSampleEquity: oosVal,
-      drawdownPercent: Number(ddPct.toFixed(2)),
-      phase: isOOS ? 'OOS' : 'IS',
-    });
+  try {
+    const wsRoot = API_BASE
+      ? API_BASE.replace(/^http/i, 'ws')
+      : `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}`;
+    socket = new WebSocket(`${wsRoot}/api/ws`);
+    socket.onmessage = (event) => {
+      try {
+        const snapshot = JSON.parse(event.data) as {
+          account?: BackendAccount;
+          positions?: BackendPosition[];
+        };
+        if (snapshot.account && snapshot.positions) {
+          emit(snapshot.account, snapshot.positions);
+        }
+      } catch {
+        // Ignore malformed frames.
+      }
+    };
+    socket.onclose = () => {
+      if (!stopped) startPolling();
+    };
+    socket.onerror = () => {
+      if (!stopped && socket?.readyState !== WebSocket.OPEN) startPolling();
+    };
+  } catch {
+    startPolling();
   }
 
-  const calcSharpe = (rets: number[]): number => {
-    if (rets.length < 2) return 0;
-    const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
-    const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / rets.length;
-    const std = Math.sqrt(variance) || 0.0001;
-    return Number(((mean / std) * Math.sqrt(52)).toFixed(2));
-  };
-
-  const allReturns = [...isReturns, ...oosReturns];
-  const sharpeRatio = Math.max(-0.8, Math.min(3.4, calcSharpe(allReturns)));
-  const inSampleSharpe = Math.max(-0.8, Math.min(3.6, calcSharpe(isReturns)));
-  const outOfSampleSharpe = Math.max(-1.0, Math.min(3.2, calcSharpe(oosReturns)));
-
-  const netProfitUsd = Number((equity - startingCapital).toFixed(2));
-  const netReturnPercent = Number(((netProfitUsd / startingCapital) * 100).toFixed(2));
-  const inSampleProfitUsd = Number((splitEquity - startingCapital).toFixed(2));
-  const inSampleReturnPercent = Number(
-    ((inSampleProfitUsd / startingCapital) * 100).toFixed(2)
-  );
-  const outOfSampleProfitUsd = Number((equity - splitEquity).toFixed(2));
-  const outOfSampleReturnPercent = Number(
-    ((outOfSampleProfitUsd / splitEquity) * 100).toFixed(2)
-  );
-
-  // Average position size in units using average equity, ATR stop pips, and 50:1 leverage cap
-  const avgEquity = (startingCapital + equity) / 2;
-  const spec = PAIR_MARKET_SPECS[request.pair];
-  const avgStopPips = tfAtrPips[request.timeframe] * request.stopLossAtrMultiplier;
-  const avgRiskUsd = avgEquity * (request.riskPercentPerTrade / 100);
-  const riskUnits = Math.floor(avgRiskUsd / Math.max(0.00001, avgStopPips * spec.pipValueUsdPerUnit));
-  const unitNotionalMult = request.pair.startsWith('USD_') ? 1 : spec.price;
-  const marginMaxUnits = Math.floor((avgEquity * ACCOUNT_LEVERAGE) / unitNotionalMult);
-  const avgPositionUnits = Math.max(100, Math.min(riskUnits, marginMaxUnits));
-
-  const wins = allReturns.filter((r) => r > 0).reduce((a, b) => a + b, 0);
-  const losses = Math.abs(allReturns.filter((r) => r < 0).reduce((a, b) => a + b, 0)) || 0.001;
-  const profitFactor = Number(Math.max(0.65, Math.min(3.2, wins / losses)).toFixed(2));
-  const winRatePercent = Number(
-    Math.max(36, Math.min(76, prior.baseWinRate * 100 + (effectiveEdge - 0.18) * 35)).toFixed(1)
-  );
-
-  const slCandidates = [
-    Math.max(0.5, Number((request.stopLossAtrMultiplier - 0.4).toFixed(1))),
-    Number(request.stopLossAtrMultiplier.toFixed(1)),
-    Math.min(4.0, Number((request.stopLossAtrMultiplier + 0.4).toFixed(1))),
-  ];
-  const tpCandidates = [
-    Math.max(1.0, Number((request.takeProfitAtrMultiplier - 0.6).toFixed(1))),
-    Number(request.takeProfitAtrMultiplier.toFixed(1)),
-    Math.min(6.0, Number((request.takeProfitAtrMultiplier + 0.6).toFixed(1))),
-  ];
-
-  const parameterSweep: ParameterSweepRow[] = [];
-  let rowIdx = 1;
-  for (const sl of slCandidates) {
-    for (const tp of tpCandidates) {
-      const isCurrent =
-        sl === Number(request.stopLossAtrMultiplier.toFixed(1)) &&
-        tp === Number(request.takeProfitAtrMultiplier.toFixed(1));
-
-      if (isCurrent) {
-        parameterSweep.push({
-          id: `SWP-${rowIdx++}`,
-          slAtr: sl,
-          tpAtr: tp,
-          riskPercent: request.riskPercentPerTrade,
-          netReturnPercent,
-          netProfitUsd,
-          sharpeRatio,
-          oosSharpeRatio: outOfSampleSharpe,
-          profitFactor,
-          maxDrawdownPercent: Number(maxDDPercent.toFixed(2)),
-          maxDrawdownUsd: Number(maxDDUsd.toFixed(2)),
-          totalTrades: expectedTrades,
-        });
-      } else {
-        const localRr = tp / Math.max(0.4, sl);
-        const deltaScore =
-          0.06 - Math.abs(localRr - 2.0) * 0.035 - rrSweetSpot + (rand() - 0.5) * 0.14;
-        const rowSharpe = Number(
-          Math.max(0.25, Math.min(3.3, sharpeRatio + deltaScore * 3.2)).toFixed(2)
-        );
-        const rowOosSharpe = Number(
-          Math.max(0.1, Math.min(3.0, rowSharpe * (0.78 + rand() * 0.16))).toFixed(2)
-        );
-        const rowRet = Number((netReturnPercent + deltaScore * 42).toFixed(2));
-        const rowProfitUsd = Number(((startingCapital * rowRet) / 100).toFixed(2));
-        const rowPf = Number(
-          Math.max(0.75, Math.min(3.1, profitFactor + deltaScore * 1.4)).toFixed(2)
-        );
-        const rowDdPct = Number(
-          Math.max(
-            1.8,
-            maxDDPercent * (1 - deltaScore * 0.8 + (sl - request.stopLossAtrMultiplier) * 0.12)
-          ).toFixed(2)
-        );
-        const rowDdUsd = Number(
-          (((startingCapital + Math.max(0, rowProfitUsd * 0.6)) * rowDdPct) / 100).toFixed(2)
-        );
-        const rowTrades = Math.max(
-          24,
-          Math.round(expectedTrades * (1 + (request.stopLossAtrMultiplier - sl) * 0.08))
-        );
-
-        parameterSweep.push({
-          id: `SWP-${rowIdx++}`,
-          slAtr: sl,
-          tpAtr: tp,
-          riskPercent: request.riskPercentPerTrade,
-          netReturnPercent: rowRet,
-          netProfitUsd: rowProfitUsd,
-          sharpeRatio: rowSharpe,
-          oosSharpeRatio: rowOosSharpe,
-          profitFactor: rowPf,
-          maxDrawdownPercent: rowDdPct,
-          maxDrawdownUsd: rowDdUsd,
-          totalTrades: rowTrades,
-        });
-      }
+  return () => {
+    stopped = true;
+    if (pollTimer !== undefined) window.clearInterval(pollTimer);
+    if (socket) {
+      socket.onclose = null;
+      socket.close();
     }
-  }
-
-  parameterSweep.sort((a, b) => b.sharpeRatio - a.sharpeRatio);
-
-  return {
-    request: { ...request, startingBankroll: startingCapital },
-    startingBankroll: startingCapital,
-    endingEquity: Number(equity.toFixed(2)),
-    netProfitUsd,
-    netReturnPercent,
-    sharpeRatio,
-    profitFactor,
-    maxDrawdownPercent: Number(maxDDPercent.toFixed(2)),
-    maxDrawdownUsd: Number(maxDDUsd.toFixed(2)),
-    avgPositionUnits,
-    totalTrades: expectedTrades,
-    winRatePercent,
-    inSampleReturnPercent,
-    inSampleProfitUsd,
-    outOfSampleReturnPercent,
-    outOfSampleProfitUsd,
-    inSampleSharpe,
-    outOfSampleSharpe,
-    splitDate: curve[splitIndex]?.date ?? request.endDate,
-    equityCurve: curve,
-    parameterSweep,
-    executionTimeMs: Math.round(performance.now() - startedAt),
   };
 }
 
 // -----------------------------------------------------------------------------
-// Bot Deployment & Risk Guardrails
+// Walk-forward backtest engine (FastAPI/backtesting.py)
 // -----------------------------------------------------------------------------
 
-export async function fetchBots(): Promise<BotConfig[]> {
-  await delay(80);
-  return bots.map((b) => ({ ...b }));
-}
+function mapEquityCurve(
+  points: Array<{
+    time: string;
+    equity: number;
+    drawdownPct?: number;
+    phase: 'in_sample' | 'out_of_sample';
+  }>
+): BacktestEquityPoint[] {
+  if (points.length === 0) return [];
+  const lastInSample = [...points].reverse().find((point) => point.phase === 'in_sample');
+  const firstOutOfSample = points.find((point) => point.phase === 'out_of_sample');
+  const lastInSampleEquity = lastInSample?.equity ?? null;
+  const firstOutOfSampleEquity = firstOutOfSample?.equity ?? null;
 
-export async function toggleBotDeployment(
-  botId: string,
-  deploy: boolean
-): Promise<{ bots: BotConfig[]; account: AccountSummary }> {
-  await delay(180);
-  bots = bots.map((b) => {
-    if (b.id !== botId) return b;
-    const nextStatus = !deploy
-      ? 'PAUSED'
-      : killSwitchActive
-      ? 'STOPPED_KILL_SWITCH'
-      : 'RUNNING';
+  return points.map((point) => {
+    const inSample = point.phase === 'in_sample';
     return {
-      ...b,
-      deployed: deploy,
-      status: nextStatus,
-      lastSignalAt: deploy ? 'Awaiting tick' : 'Paused',
+      date: point.time.slice(0, 10),
+      inSampleEquity: inSample
+        ? Number(point.equity)
+        : point === firstOutOfSample
+        ? lastInSampleEquity
+        : null,
+      outOfSampleEquity: !inSample
+        ? Number(point.equity)
+        : point === lastInSample
+        ? firstOutOfSampleEquity ?? Number(point.equity)
+        : null,
+      drawdownPercent: Number(point.drawdownPct ?? 0),
+      phase: inSample ? 'IS' : 'OOS',
     };
   });
-  return {
-    bots: bots.map((b) => ({ ...b })),
-    account: computeAccountSummary(),
-  };
 }
 
-export async function saveBacktestAsBot(result: BacktestResult): Promise<{
-  created: BotConfig;
-  bots: BotConfig[];
-}> {
-  await delay(220);
-  const { request } = result;
-  const newBot: BotConfig = {
-    id: `BOT-0${bots.length + 1}`,
-    name: `${PAIR_LABELS[request.pair]} ${STRATEGY_LABELS[request.strategy].split(' ')[0]} (${request.timeframe})`,
-    strategy: request.strategy,
-    strategyLabel: STRATEGY_LABELS[request.strategy],
-    pair: request.pair,
-    displayPair: PAIR_LABELS[request.pair],
-    timeframe: request.timeframe,
-    sessionFilter: request.sessionFilter,
-    sessionLabel:
-      request.sessionFilter === 'ALL_HOURS'
-        ? 'All Hours'
-        : request.sessionFilter === 'LONDON_OPEN'
-        ? 'London Open'
-        : 'London/NY Overlap',
-    sharpeRatio: result.sharpeRatio,
-    oosSharpeRatio: result.outOfSampleSharpe,
-    maxDrawdownPercent: result.maxDrawdownPercent,
-    winRatePercent: result.winRatePercent,
-    profitFactor: result.profitFactor,
-    backtestReturnPercent: result.netReturnPercent,
-    deployed: false,
-    status: 'PAUSED',
-    livePnl: 0,
-    tradesThisWeek: 0,
-    lastSignalAt: 'Saved from Lab',
-    params: {
-      slAtr: request.stopLossAtrMultiplier,
-      tpAtr: request.takeProfitAtrMultiplier,
-      riskPercent: request.riskPercentPerTrade,
-    },
-  };
-  bots = [newBot, ...bots];
-  return { created: newBot, bots: bots.map((b) => ({ ...b })) };
-}
-
-export async function fetchRiskGuardrails(): Promise<RiskGuardrails> {
-  await delay(70);
-  return { ...riskGuardrails };
-}
-
-export async function updateRiskGuardrails(next: RiskGuardrails): Promise<{
-  guardrails: RiskGuardrails;
-  account: AccountSummary;
-}> {
-  await delay(200);
-  riskGuardrails = { ...next };
-  return {
-    guardrails: { ...riskGuardrails },
-    account: computeAccountSummary(),
-  };
-}
-
-export async function fetchUpcomingNewsEvents(): Promise<EconomicEvent[]> {
-  await delay(50);
-  return UPCOMING_NEWS.map((e) => ({ ...e }));
-}
-
-// -----------------------------------------------------------------------------
-// Broker Connection (OANDA v20 Configuration)
-// -----------------------------------------------------------------------------
-
-export async function fetchBrokerConfig(): Promise<BrokerConfig> {
-  await delay(60);
-  return { ...brokerConfig };
-}
-
-export async function saveBrokerConfig(next: BrokerConfig): Promise<{
-  brokerConfig: BrokerConfig;
-  account: AccountSummary;
-}> {
-  await delay(220);
-  currentEnv = next.oandaEnv;
-  envBalances[currentEnv].accountId =
-    next.oandaAccountId.trim() || envBalances[currentEnv].accountId;
-  brokerConfig = {
-    ...next,
-    restEndpoint:
-      next.oandaEnv === 'live'
-        ? 'https://api-fxtrade.oanda.com/v3'
-        : 'https://api-fxpractice.oanda.com/v3',
-    streamEndpoint:
-      next.oandaEnv === 'live'
-        ? 'https://stream-fxtrade.oanda.com/v3'
-        : 'https://stream-fxpractice.oanda.com/v3',
-  };
-  return {
-    brokerConfig: { ...brokerConfig },
-    account: computeAccountSummary(),
-  };
-}
-
-export async function testOandaConnection(
-  config: BrokerConfig
-): Promise<ConnectionTestResult> {
-  const simulatedLatency = Math.round(28 + Math.random() * 34);
-  await delay(380 + simulatedLatency);
-
-  const accountValid = config.oandaAccountId.trim().length >= 8;
-  const tokenValid = config.oandaAccessToken.trim().length >= 16;
-  const endpoint =
-    config.oandaEnv === 'live'
-      ? 'https://api-fxtrade.oanda.com/v3'
-      : 'https://api-fxpractice.oanda.com/v3';
-
-  if (!accountValid || !tokenValid) {
-    return {
-      connected: false,
-      latencyMs: simulatedLatency,
-      environment: config.oandaEnv,
-      endpoint,
-      accountCurrency: 'USD',
-      serverTimeUtc: new Date().toISOString(),
-      message: !accountValid
-        ? 'Authentication rejected: OANDA_ACCOUNT_ID format is invalid.'
-        : 'Authentication rejected: OANDA_ACCESS_TOKEN is missing or too short.',
+export async function runBacktest(request: BacktestRequest): Promise<BacktestResult> {
+  const raw = await post<{
+    request: {
+      startingBalance: number;
     };
-  }
+    inSample: {
+      startingBalance: number;
+      finalBalance: number;
+      dollarPnl: number;
+      totalReturnPct: number;
+      maxDrawdownPct: number;
+      dollarMaxDrawdown: number;
+      winRate: number;
+      profitFactor: number;
+      sharpe: number;
+      trades: number;
+    };
+    outOfSample: {
+      startingBalance: number;
+      finalBalance: number;
+      dollarPnl: number;
+      totalReturnPct: number;
+      maxDrawdownPct: number;
+      dollarMaxDrawdown: number;
+      winRate: number;
+      profitFactor: number;
+      sharpe: number;
+      trades: number;
+    };
+    equityCurve: Array<{
+      time: string;
+      equity: number;
+      drawdownPct?: number;
+      phase: 'in_sample' | 'out_of_sample';
+    }>;
+    trades?: Array<{ units: number; direction: 'LONG' | 'SHORT'; pnl: number }>;
+    parameterSweep?: Array<{
+      id: string;
+      slAtr: number;
+      tpAtr: number;
+      riskPercent: number;
+      netReturnPercent: number;
+      netProfitUsd: number;
+      sharpeRatio: number;
+      oosSharpeRatio: number;
+      profitFactor: number;
+      maxDrawdownPercent: number;
+      maxDrawdownUsd: number;
+      totalTrades: number;
+    }>;
+    durationMs: number;
+  }>('/backtest/run', {
+    strategy: strategyToBackend(request.strategy),
+    instrument: request.pair,
+    granularity: request.timeframe,
+    startingBalance: request.startingBankroll,
+    riskPercent: request.riskPercentPerTrade,
+    session: sessionToBackend(request.sessionFilter),
+    atrStopMultiplier: request.stopLossAtrMultiplier,
+    atrTakeProfitMultiplier: request.takeProfitAtrMultiplier,
+    spreadPips: request.simulatedSpreadPips,
+    splitRatio: request.inSampleSplitPercent / 100,
+    start: request.startDate,
+    end: request.endDate,
+    useCache: true,
+    includeSweep: true,
+  });
+
+  const is = raw.inSample;
+  const oos = raw.outOfSample;
+  const starting = Number(raw.request?.startingBalance ?? request.startingBankroll);
+  const netProfit = Number(is.dollarPnl) + Number(oos.dollarPnl);
+  const totalTrades = Number(is.trades) + Number(oos.trades);
+  const wins = (Number(is.winRate) / 100) * Number(is.trades) + (Number(oos.winRate) / 100) * Number(oos.trades);
+  const rawTrades = raw.trades ?? [];
+  const avgUnits =
+    rawTrades.length > 0
+      ? rawTrades.reduce((sum, trade) => sum + Math.abs(Number(trade.units)), 0) /
+        rawTrades.length
+      : 0;
 
   return {
-    connected: true,
-    latencyMs: simulatedLatency,
-    environment: config.oandaEnv,
-    endpoint,
-    accountCurrency: 'USD',
-    serverTimeUtc: new Date().toISOString(),
-    message: `Authenticated with OANDA v20 (${config.oandaEnv.toUpperCase()}) — Pricing stream ready.`,
+    request: { ...request, startingBankroll: starting },
+    startingBankroll: starting,
+    endingEquity: Number(oos.finalBalance),
+    netProfitUsd: netProfit,
+    netReturnPercent: starting > 0 ? (netProfit / starting) * 100 : 0,
+    sharpeRatio: Number(oos.sharpe || is.sharpe),
+    profitFactor: Number(oos.profitFactor || is.profitFactor),
+    maxDrawdownPercent: Math.max(Number(is.maxDrawdownPct), Number(oos.maxDrawdownPct)),
+    maxDrawdownUsd: Math.max(
+      Number(is.dollarMaxDrawdown),
+      Number(oos.dollarMaxDrawdown)
+    ),
+    avgPositionUnits: avgUnits,
+    totalTrades,
+    winRatePercent: totalTrades > 0 ? (wins / totalTrades) * 100 : 0,
+    inSampleReturnPercent: Number(is.totalReturnPct),
+    inSampleProfitUsd: Number(is.dollarPnl),
+    outOfSampleReturnPercent: Number(oos.totalReturnPct),
+    outOfSampleProfitUsd: Number(oos.dollarPnl),
+    inSampleSharpe: Number(is.sharpe),
+    outOfSampleSharpe: Number(oos.sharpe),
+    splitDate:
+      (raw.equityCurve ?? []).find((point) => point.phase === 'out_of_sample')?.time.slice(0, 10) ??
+      request.endDate,
+    equityCurve: mapEquityCurve(raw.equityCurve ?? []),
+    parameterSweep: (raw.parameterSweep ?? []).map((row) => ({
+      id: row.id,
+      slAtr: Number(row.slAtr),
+      tpAtr: Number(row.tpAtr),
+      riskPercent: Number(row.riskPercent),
+      netReturnPercent: Number(row.netReturnPercent),
+      netProfitUsd: Number(row.netProfitUsd),
+      sharpeRatio: Number(row.sharpeRatio),
+      oosSharpeRatio: Number(row.oosSharpeRatio),
+      profitFactor: Number(row.profitFactor),
+      maxDrawdownPercent: Number(row.maxDrawdownPercent),
+      maxDrawdownUsd: Number(row.maxDrawdownUsd),
+      totalTrades: Number(row.totalTrades),
+    })),
+    executionTimeMs: Number(raw.durationMs),
   };
 }

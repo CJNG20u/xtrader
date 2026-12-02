@@ -242,13 +242,22 @@ export default function App() {
     }
   }, [account]);
 
-  const handleClosePosition = useCallback(async (positionId: string) => {
-    const { closedLog, positions: nextPos, account: nextAcct } =
-      await closePosition(positionId);
-    setPositions(nextPos);
-    setAccount(nextAcct);
-    setTradeLogs((prev) => [closedLog, ...prev]);
-  }, []);
+  const handleClosePosition = useCallback(
+    async (positionId: string) => {
+      try {
+        const { closedLog, positions: nextPos, account: nextAcct } =
+          await closePosition(positionId);
+        setPositions(nextPos);
+        setAccount(nextAcct);
+        setTradeLogs((prev) => [closedLog, ...prev]);
+      } catch (error) {
+        showToast(
+          `Close rejected: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    },
+    [showToast]
+  );
 
   const handleRestorePositions = useCallback(async () => {
     const { positions: nextPos, account: nextAcct } = await restoreSamplePositions();
@@ -258,13 +267,19 @@ export default function App() {
 
   const handlePlaceSimulatedOrder = useCallback(
     async (req: OrderSizingRequest) => {
-      const { position, positions: nextPos, account: nextAcct } =
-        await placeSimulatedOrder(req);
-      setPositions(nextPos);
-      setAccount(nextAcct);
-      showToast(
-        `Simulated ${position.direction} ${position.displayPair} (${position.units.toLocaleString()} units) opened.`
-      );
+      try {
+        const { position, positions: nextPos, account: nextAcct } =
+          await placeSimulatedOrder(req);
+        setPositions(nextPos);
+        setAccount(nextAcct);
+        showToast(
+          `Submitted ${position.direction} ${position.displayPair} (${position.units.toLocaleString()} units).`
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        showToast(`Order rejected: ${message}`);
+        throw error;
+      }
     },
     [showToast]
   );

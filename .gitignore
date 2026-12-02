@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+.pylibs/
+data/
+__pycache__/
+*.pyc
+.pytest_cache/

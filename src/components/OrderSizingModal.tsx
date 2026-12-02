@@ -40,12 +40,14 @@ export const OrderSizingModal: React.FC<OrderSizingModalProps> = ({
   const [riskPercent, setRiskPercent] = useState<number>(account.activeRiskPercent);
   const [submitting, setSubmitting] = useState(false);
   const [submittedNotice, setSubmittedNotice] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setPair(initialPair);
       setRiskPercent(account.activeRiskPercent);
       setSubmittedNotice(false);
+      setErrorMessage(null);
     }
   }, [isOpen, initialPair, account.activeRiskPercent]);
 
@@ -75,6 +77,7 @@ export const OrderSizingModal: React.FC<OrderSizingModalProps> = ({
   const handleSubmitOrder = async () => {
     if (!canPlaceOrder || !onPlaceSimulatedOrder) return;
     setSubmitting(true);
+    setErrorMessage(null);
     try {
       await onPlaceSimulatedOrder({
         pair,
@@ -87,6 +90,8 @@ export const OrderSizingModal: React.FC<OrderSizingModalProps> = ({
         setSubmittedNotice(false);
         onClose();
       }, 900);
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : String(error));
     } finally {
       setSubmitting(false);
     }
@@ -348,6 +353,13 @@ export const OrderSizingModal: React.FC<OrderSizingModalProps> = ({
                 Position size automatically capped by available Free Margin ({preview.leverage}:1 leverage max:{' '}
                 <strong className="font-mono">{formatUnits(preview.maxAllowedUnitsByMargin)} units</strong>).
               </span>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div className="flex items-start gap-2.5 rounded-md border border-rose-500/35 bg-rose-500/8 p-3 text-xs text-rose-200">
+              <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{errorMessage}</span>
             </div>
           )}
 

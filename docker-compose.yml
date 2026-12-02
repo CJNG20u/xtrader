@@ -1,0 +1,41 @@
+services:
+  forex-lab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: forex-lab:2.0
+    container_name: forex-lab
+    restart: unless-stopped
+    init: true
+    ports:
+      - "8000:8000"
+    environment:
+      OANDA_ENV: ${OANDA_ENV:-practice}
+      OANDA_ACCOUNT_ID: ${OANDA_ACCOUNT_ID:-}
+      OANDA_ACCESS_TOKEN: ${OANDA_ACCESS_TOKEN:-}
+      VIRTUAL_ALLOCATION_CAP: ${VIRTUAL_ALLOCATION_CAP:-1000}
+      DEFAULT_RISK_PCT: ${DEFAULT_RISK_PCT:-1.0}
+      DAILY_MAX_DRAWDOWN_PCT: ${DAILY_MAX_DRAWDOWN_PCT:-3.0}
+      MAX_CONCURRENT_USD_PAIRS: ${MAX_CONCURRENT_USD_PAIRS:-2}
+      NEWS_FILTER_ENABLED: ${NEWS_FILTER_ENABLED:-true}
+      NEWS_PAUSE_MINUTES_BEFORE: ${NEWS_PAUSE_MINUTES_BEFORE:-30}
+      NEWS_PAUSE_MINUTES_AFTER: ${NEWS_PAUSE_MINUTES_AFTER:-15}
+      KILL_SWITCH: ${KILL_SWITCH:-true}
+      BOT_POLL_SECONDS: ${BOT_POLL_SECONDS:-20}
+      WS_INTERVAL_SECONDS: ${WS_INTERVAL_SECONDS:-2}
+      DATABASE_PATH: /data/forex_lab.db
+      CANDLE_DIR: /data/candles
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
