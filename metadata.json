@@ -1,0 +1,6 @@
+{
+  "name": "Meridian FX",
+  "description": "Institutional Forex strategy backtesting, walk-forward optimization, and automated OANDA trading terminal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
